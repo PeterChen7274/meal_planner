@@ -4,7 +4,7 @@ import asyncio
 from uuid import uuid4
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select, func
+from sqlalchemy import select, func, delete
 from sqlalchemy.orm import Session
 from .database import Base, engine, get_db, migrate_schema
 from . import models
@@ -66,6 +66,9 @@ def list_ingredients(db: Session=Depends(get_db)):
 def update_ingredient(ingredient_id:int, payload:IngredientIn, db:Session=Depends(get_db)):
     obj=db.get(Ingredient,ingredient_id)
     if not obj: raise HTTPException(404,"Ingredient not found")
+    duplicate=db.scalar(select(Ingredient).where(func.lower(Ingredient.name)==payload.name.lower(),Ingredient.id!=ingredient_id))
+    if duplicate: raise HTTPException(409,"Another ingredient already uses that name")
+    # Updating ingredient metadata never changes the quantities or expiration dates of existing stock batches.
     for k,v in payload.model_dump().items(): setattr(obj,k,v)
     db.commit(); db.refresh(obj); return ingredient_data(db,obj)
 
@@ -73,6 +76,12 @@ def update_ingredient(ingredient_id:int, payload:IngredientIn, db:Session=Depend
 def delete_ingredient(ingredient_id:int, db:Session=Depends(get_db)):
     obj=db.get(Ingredient,ingredient_id)
     if not obj: raise HTTPException(404,"Ingredient not found")
+    if db.scalar(select(RecipeIngredient).where(RecipeIngredient.ingredient_id==ingredient_id)):
+        raise HTTPException(409,"Ingredient is used by a recipe. Remove it from recipes before deleting it.")
+    for row in db.scalars(select(Stock).where(Stock.ingredient_id==ingredient_id)):
+        db.delete(row)
+    for row in db.scalars(select(InventoryTransaction).where(InventoryTransaction.ingredient_id==ingredient_id)):
+        db.delete(row)
     db.delete(obj); db.commit()
 
 @app.post("/ingredients/{ingredient_id}/restock", status_code=201)
@@ -83,6 +92,31 @@ def restock(ingredient_id:int, payload:RestockIn, db:Session=Depends(get_db)):
     if db.scalar(select(InventoryTransaction).where(InventoryTransaction.idempotency_key==key)): raise HTTPException(409,"Transaction key already processed")
     InventoryLedger.add_stock(db,ing,payload.quantity,key)
     return ingredient_data(db,ing)
+
+@app.post("/ingredients/{ingredient_id}/adjust-stock", status_code=201)
+def decrease_ingredient_stock(ingredient_id:int,payload:RestockIn,db:Session=Depends(get_db)):
+    ingredient=db.get(Ingredient,ingredient_id)
+    if not ingredient: raise HTTPException(404,"Ingredient not found")
+    key=payload.idempotency_key or str(uuid4())
+    if db.scalar(select(InventoryTransaction).where(InventoryTransaction.idempotency_key==key)):
+        raise HTTPException(409,"Transaction key already processed")
+    now=datetime.utcnow()
+    batches=db.scalars(select(Stock).where(Stock.ingredient_id==ingredient_id,Stock.expires_at>now).order_by(Stock.expires_at,Stock.created_at,Stock.id)).all()
+    available=sum(batch.quantity for batch in batches)
+    if payload.quantity>available:
+        raise HTTPException(409,f"Cannot decrease by {payload.quantity}; only {available} {ingredient.unit} is currently available")
+    remaining=payload.quantity
+    for batch in batches:
+        removed=min(batch.quantity,remaining)
+        batch.quantity-=removed
+        remaining-=removed
+        if batch.quantity==0:
+            db.delete(batch)
+        if remaining==0:
+            break
+    db.add(InventoryTransaction(ingredient_id=ingredient_id,transaction_type=TransactionType.ADJUSTMENT,delta=-payload.quantity,idempotency_key=key))
+    db.commit()
+    return ingredient_data(db,ingredient)
 
 @app.post("/recipes",status_code=201)
 def create_recipe(payload:RecipeIn, db:Session=Depends(get_db)):
@@ -95,10 +129,44 @@ def create_recipe(payload:RecipeIn, db:Session=Depends(get_db)):
     for tag in payload.tags: db.add(RecipeTag(recipe_id=obj.id,tag=tag))
     db.commit(); return recipe_data(db,obj)
 
+@app.patch("/recipes/{recipe_id}")
+def update_recipe(recipe_id:int, payload:RecipeIn, db:Session=Depends(get_db)):
+    obj=db.get(Recipe,recipe_id)
+    if not obj: raise HTTPException(404,"Recipe not found")
+    duplicate=db.scalar(select(Recipe).where(func.lower(Recipe.name)==payload.name.lower(),Recipe.id!=recipe_id))
+    if duplicate: raise HTTPException(409,"Another recipe already uses that name")
+    if any(not db.get(Ingredient,item.ingredient_id) for item in payload.ingredients):
+        raise HTTPException(404,"One or more ingredients were not found")
+    scheduled=bool(db.scalar(select(CookRecipe.id).where(CookRecipe.recipe_id==recipe_id).limit(1)) or db.scalar(select(MealRecipe.id).where(MealRecipe.recipe_id==recipe_id).limit(1)))
+    old_ingredients={(row.ingredient_id,row.quantity) for row in db.scalars(select(RecipeIngredient).where(RecipeIngredient.recipe_id==recipe_id))}
+    new_ingredients={(item.ingredient_id,item.quantity) for item in payload.ingredients}
+    if scheduled and old_ingredients!=new_ingredients:
+        raise HTTPException(409,"Ingredients for a scheduled recipe cannot be changed while plans reference it")
+    prepared=db.scalar(select(PreparedRecipeStock).where(PreparedRecipeStock.recipe_id==recipe_id))
+    if (scheduled or prepared) and payload.use_immediately != obj.use_immediately:
+        raise HTTPException(409,"Use-immediately cannot be changed while plans or prepared servings reference the recipe")
+    max_scheduled_batch=db.scalar(select(func.max(CookRecipe.portion)).where(CookRecipe.recipe_id==recipe_id)) or 0
+    if payload.max_yield<max_scheduled_batch:
+        raise HTTPException(409,f"Maximum yield cannot be lower than an existing scheduled batch ({max_scheduled_batch})")
+    obj.name=payload.name; obj.description=payload.description; obj.default_yield=payload.default_yield
+    obj.max_yield=payload.max_yield; obj.effort=payload.effort; obj.use_immediately=payload.use_immediately
+    if old_ingredients!=new_ingredients:
+        db.execute(delete(RecipeIngredient).where(RecipeIngredient.recipe_id==recipe_id))
+        for item in payload.ingredients:
+            db.add(RecipeIngredient(recipe_id=recipe_id,ingredient_id=item.ingredient_id,quantity=item.quantity))
+    db.execute(delete(RecipeTag).where(RecipeTag.recipe_id==recipe_id))
+    for tag in set(payload.tags): db.add(RecipeTag(recipe_id=recipe_id,tag=tag))
+    db.commit(); db.refresh(obj); return recipe_data(db,obj)
+
 @app.delete("/recipes/{recipe_id}", status_code=204)
 def delete_recipe(recipe_id:int, db:Session=Depends(get_db)):
     obj=db.get(Recipe,recipe_id)
     if not obj: raise HTTPException(404,"Recipe not found")
+    if db.scalar(select(CookRecipe.id).where(CookRecipe.recipe_id==recipe_id).limit(1)) or db.scalar(select(MealRecipe.id).where(MealRecipe.recipe_id==recipe_id).limit(1)):
+        raise HTTPException(409,"Recipe is referenced by a plan schedule and cannot be deleted")
+    db.execute(delete(RecipeIngredient).where(RecipeIngredient.recipe_id==recipe_id))
+    db.execute(delete(RecipeTag).where(RecipeTag.recipe_id==recipe_id))
+    db.execute(delete(PreparedRecipeStock).where(PreparedRecipeStock.recipe_id==recipe_id))
     db.delete(obj); db.commit()
 
 @app.get("/recipes")
@@ -124,16 +192,37 @@ def list_meal_templates(db: Session=Depends(get_db)):
 
 @app.post("/meals", status_code=201)
 def create_meal_template(payload: MealIn, db: Session=Depends(get_db)):
-    if not payload.composition:
-        raise HTTPException(400, "A meal template needs at least one recipe type")
-    if any(quantity <= 0 for quantity in payload.composition.values()):
-        raise HTTPException(400, "Composition quantities must be positive")
+    if db.scalar(select(Meal).where(func.lower(Meal.name)==payload.name.lower())):
+        raise HTTPException(409,"A meal template already uses that name")
     obj=Meal(name=payload.name,description=payload.description)
     db.add(obj); db.flush()
     for tag, quantity in payload.composition.items():
         db.add(MealComposition(meal_id=obj.id,tag=tag,quantity=quantity))
     db.commit(); db.refresh(obj)
     return meal_template_data(db,obj)
+
+@app.patch("/meals/{meal_id}")
+def update_meal_template(meal_id:int,payload:MealIn,db:Session=Depends(get_db)):
+    obj=db.get(Meal,meal_id)
+    if not obj: raise HTTPException(404,"Meal template not found")
+    duplicate=db.scalar(select(Meal).where(func.lower(Meal.name)==payload.name.lower(),Meal.id!=meal_id))
+    if duplicate: raise HTTPException(409,"Another meal template already uses that name")
+    obj.name=payload.name; obj.description=payload.description
+    db.execute(delete(MealComposition).where(MealComposition.meal_id==meal_id))
+    for tag,quantity in payload.composition.items():
+        db.add(MealComposition(meal_id=meal_id,tag=tag,quantity=quantity))
+    db.commit(); db.refresh(obj); return meal_template_data(db,obj)
+
+@app.delete("/meals/{meal_id}",status_code=204)
+def delete_meal_template(meal_id:int,db:Session=Depends(get_db)):
+    obj=db.get(Meal,meal_id)
+    if not obj: raise HTTPException(404,"Meal template not found")
+    # Keep historical schedules intact while removing their link to the template.
+    for schedule in db.scalars(select(MealSchedule).where(MealSchedule.meal_id==meal_id)):
+        schedule.meal_id=None
+    db.execute(delete(MealComposition).where(MealComposition.meal_id==meal_id))
+    db.execute(delete(MealTypeMatch).where(MealTypeMatch.meal_id==meal_id))
+    db.delete(obj); db.commit()
 
 @app.post("/plans",status_code=201)
 def create_plan(payload:PlanProposalIn, db:Session=Depends(get_db)):

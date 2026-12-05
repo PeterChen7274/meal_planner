@@ -1,5 +1,5 @@
 from datetime import datetime, date
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator, field_validator
 from typing import Optional
 from .models.recipeTag import Tag
 from .models.cookSchedule import Time
@@ -32,6 +32,13 @@ class RecipeIn(BaseModel):
     use_immediately: bool = False
     ingredients: list[RecipeIngredientIn] = []
     tags: list[Tag] = []
+
+    @model_validator(mode="after")
+    def validate_yields(self):
+        if self.max_yield < self.default_yield:
+            raise ValueError("max_yield must be greater than or equal to default_yield")
+        return self
+
 class RecipeOut(BaseModel):
     id: int
     name: str
@@ -59,6 +66,15 @@ class MealIn(BaseModel):
     name: str
     description: str = ""
     composition: dict[Tag, int]
+
+    @field_validator("composition")
+    @classmethod
+    def validate_composition(cls, value):
+        if not value:
+            raise ValueError("composition must include at least one recipe type")
+        if any(quantity <= 0 for quantity in value.values()):
+            raise ValueError("composition quantities must be positive")
+        return value
 class CookRecipeProposal(BaseModel):
     recipe_id: int
     portions: int = Field(gt=0)
