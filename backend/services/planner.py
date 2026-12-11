@@ -1,7 +1,10 @@
 """Provider boundary for meal planning. Replace LocalPlanner with an LLM adapter implementing generate()."""
 from datetime import datetime, timedelta, date
 import json
+import os
 from typing import Protocol
+import httpx
+from pydantic import ValidationError
 from sqlalchemy import select, func
 from ..models import Ingredient, Stock, Recipe, RecipeIngredient, RecipeTag, Meal, MealComposition, MealType, MealTypeMatch, PreparedRecipeStock, InventoryTransaction, TransactionType
 
@@ -51,6 +54,44 @@ class LocalPlanner:
                     cook_date=start_date+timedelta(days=offset)
                     cook_schedules.append({"date":cook_date,"time":time_name,"description":"Prepare "+", ".join(next(r["name"] for r in recipes if r["id"]==rid) for rid in requirements),"recipes":cook_recipes})
         return {"meals":meal_rows,"cook_schedules":cook_schedules,"special_instructions":special_instructions}
+
+class GrokPlanner:
+    """xAI Grok adapter. The API key is read only by the backend."""
+    def __init__(self, api_key=None, model=None):
+        self.api_key = api_key or os.getenv("XAI_API_KEY")
+        self.model = model or os.getenv("XAI_MODEL", "grok-4.7")
+
+    def generate(self, context, start_date, days, meals_per_day, prompt, special_instructions=None):
+        if not self.api_key:
+            raise RuntimeError("Grok is selected but XAI_API_KEY is not configured on the backend.")
+        try:
+            response = httpx.post(
+                "https://api.x.ai/v1/responses",
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={"model": self.model, "input": prompt, "store": False,
+                      "text": {"format": {"type": "json_object"}}},
+                timeout=180.0,
+            )
+            response.raise_for_status()
+            result = response.json()
+            output_text = "".join(
+                part.get("text", "")
+                for item in result.get("output", []) if item.get("type") == "message"
+                for part in item.get("content", []) if part.get("type") == "output_text"
+            )
+            if not output_text:
+                raise ValueError("Grok returned no JSON plan text.")
+            proposal = json.loads(output_text)
+            from ..schemas import PlanProposalIn
+            parsed = PlanProposalIn.model_validate({"start_date": start_date, "days": days, **proposal})
+            return {"meals": [meal.model_dump(mode="json") for meal in parsed.meals],
+                    "cook_schedules": [cook.model_dump(mode="json") for cook in parsed.cook_schedules],
+                    "special_instructions": special_instructions}
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text[:500]
+            raise RuntimeError(f"xAI API returned HTTP {exc.response.status_code}: {detail}") from exc
+        except (httpx.HTTPError, json.JSONDecodeError, ValidationError, ValueError) as exc:
+            raise RuntimeError(f"Could not get a valid meal plan from Grok: {exc}") from exc
 
 def build_context(db):
     now=datetime.utcnow()

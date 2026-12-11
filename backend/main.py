@@ -1,6 +1,7 @@
 from datetime import date, datetime, time, timedelta
 from contextlib import asynccontextmanager
 import asyncio
+from dotenv import load_dotenv
 from uuid import uuid4
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,7 +11,9 @@ from .database import Base, engine, get_db, migrate_schema
 from . import models
 from .models import Ingredient, Stock, Recipe, RecipeIngredient, RecipeTag, InventoryTransaction, TransactionType, Plan, Status, MealSchedule, MealRecipe, MealComposition, Meal, MealType, MealTypeMatch, CookSchedule, CookRecipe, PreparedRecipeStock, Time
 from .schemas import IngredientIn, IngredientCreate, RestockIn, RecipeIn, PlanGenerateIn, PlanProposalIn, MealIn
-from .services.planner import LocalPlanner, build_context, build_planning_prompt, InventoryLedger
+from .services.planner import GrokPlanner, LocalPlanner, build_context, build_planning_prompt, InventoryLedger
+
+load_dotenv()
 
 Base.metadata.create_all(bind=engine)
 migrate_schema()
@@ -41,7 +44,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-planner = LocalPlanner()
 
 @app.get("/health")
 def health(): return {"status":"ok"}
@@ -183,7 +185,11 @@ def get_recipe(recipe_id:int, db:Session=Depends(get_db)):
 def generate_plan(payload:PlanGenerateIn, db:Session=Depends(get_db)):
     context=build_context(db)
     prompt=build_planning_prompt(context,payload.start_date,payload.days,payload.special_instructions or "")
-    generated=planner.generate(context,payload.start_date,payload.days,payload.meals_per_day,prompt,payload.special_instructions)
+    planner = GrokPlanner() if payload.provider == "grok" else LocalPlanner()
+    try:
+        generated=planner.generate(context,payload.start_date,payload.days,payload.meals_per_day,prompt,payload.special_instructions)
+    except RuntimeError as exc:
+        raise HTTPException(503 if "XAI_API_KEY" in str(exc) else 502, str(exc)) from exc
     return {"start_date":payload.start_date,"days":payload.days,"context":context,"prompt":prompt,**generated}
 
 @app.get("/meals")

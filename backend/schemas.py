@@ -1,6 +1,6 @@
 from datetime import datetime, date
 from pydantic import BaseModel, Field, model_validator, field_validator
-from typing import Optional
+from typing import Optional, Literal
 from .models.recipeTag import Tag
 from .models.cookSchedule import Time
 
@@ -90,6 +90,7 @@ class PlanGenerateIn(BaseModel):
     days: int = Field(default=7, ge=1, le=14)
     meals_per_day: int = Field(default=2, ge=1, le=4)
     special_instructions: str | None = Field(default=None, max_length=4000)
+    provider: Literal["local", "grok"] = "local"
 class PlanProposalIn(BaseModel):
     start_date: date
     days: int = Field(default=7, ge=1, le=14)
